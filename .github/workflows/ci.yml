@@ -54,6 +54,9 @@ jobs:
       - name: Lint
         run: npm run lint
 
+      - name: Test Apps Script
+        run: npm run test:apps-script
+
       - name: Type-check
         run: npm run typecheck
 

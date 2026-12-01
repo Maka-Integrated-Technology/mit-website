@@ -8,3 +8,7 @@ build
 .claude
 
 .env.production
+
+# clasp (Apps Script deploy): credentials and generated config
+.clasprc.json
+.clasp.json

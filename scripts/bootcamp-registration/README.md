@@ -6,6 +6,10 @@ does not need a separately hosted API server.
 
 ## Connect the response spreadsheet
 
+> Once **Automatic deployment** (below) is set up, you no longer copy `Code.gs`
+> into Apps Script by hand: merging a change to `main` deploys it. Steps 3 and 6
+> below are then only needed for the very first deployment.
+
 1. Open the Maka Tech Bootcamp Participant sheet shared for this project. Keep
    it private to the Maka Tech staff who will review applications.
 2. In the sheet, open **Extensions → Apps Script**.
@@ -66,6 +70,76 @@ and **Payment reported at**, to the end of an existing header row if they are mi
 so sheets from earlier versions upgrade themselves. Do not rename, reorder or
 delete the first 14 columns: the script refuses to write if they change.
 Do not publish or share the response sheet with applicants.
+
+## Automatic deployment
+
+The workflow [`deploy-apps-script.yml`](../../.github/workflows/deploy-apps-script.yml)
+publishes this folder to Apps Script whenever `Code.gs`, `appsscript.json` or
+`.claspignore` changes on `main`. It uses Google's
+[`clasp`](https://github.com/google/clasp) command-line tool. It first runs the
+script tests (`npm run test:apps-script`), and a failing test stops the deploy.
+It then pushes the code and **updates the existing web app deployment**, so the
+`/exec` URL in the website never changes. Script properties such as
+`RESEND_API_KEY` are not touched.
+
+### One-time setup
+
+1. **Turn on the Apps Script API** for your Google account at
+   <https://script.google.com/home/usersettings>.
+2. **Get two IDs** from the Apps Script project:
+   - Script ID: **Project Settings → IDs → Script ID**.
+   - Deployment ID: **Deploy → Manage deployments**, select the web app
+     deployment, copy its **Deployment ID**. It is also the text between
+     `/macros/s/` and `/exec` in the web app URL.
+3. **Make `appsscript.json` match the editor.** The first push overwrites the
+   project's manifest with the one in this folder. Open the project's
+   `appsscript.json` (Project Settings → "Show appsscript.json manifest file in
+   editor"), compare it with [`appsscript.json`](appsscript.json), and fix the
+   repository copy if they differ (for example the time zone, or scopes). It must
+   keep `runtimeVersion` `V8`, the `webapp` access settings, and exactly the
+   scopes the script uses.
+4. **Log in to clasp once on your computer.** This opens a browser to approve
+   access and saves a credentials file at `~/.clasprc.json`:
+
+   ```bash
+   npx @google/clasp@3.4.1 login
+   ```
+
+   Log in with the Google account that owns the script.
+
+5. **Add them to GitHub** (repository **Settings → Environments → New
+   environment**, named `apps-script`):
+   - Restrict **Deployment branches** to `main`. Optionally add **Required
+     reviewers** so a person approves each deploy.
+   - Environment **secret** `CLASPRC_JSON`: the full contents of
+     `~/.clasprc.json`. On macOS: `pbcopy < ~/.clasprc.json`, then paste.
+   - Environment **variables** `APPS_SCRIPT_ID` and `APPS_SCRIPT_DEPLOYMENT_ID`:
+     the two IDs from step 2.
+6. **Run it once by hand:** **Actions → Deploy Apps Script → Run workflow** on
+   `main`, and check that **Deploy to Apps Script** is green. Then open the
+   project in Apps Script and confirm the code and the deployment's new version.
+
+After that, every merge to `main` that changes the script deploys it.
+
+### Things to know
+
+- **`CLASPRC_JSON` is a login for your Google account.** Treat it like a
+  password: only as an environment secret, never in the repository or in chat.
+  To revoke it, remove the clasp app at
+  <https://myaccount.google.com/permissions>, delete the secret, and repeat
+  step 4 and 5 for a new one.
+- **A new Google permission still needs a click.** If a change adds a service
+  that needs a new scope (for example a new `oauthScopes` entry), the web app
+  fails until the script's owner opens the editor, runs any function, and
+  approves the prompt. The workflow cannot do this. Add the scope to
+  `appsscript.json` in the same change.
+- **Roll back** by reverting the commit on `main` (the revert deploys), or in
+  Apps Script under **Deploy → Manage deployments → Edit** by choosing an
+  older version.
+- **Do not edit the code in the Apps Script editor.** The next deploy replaces
+  it with the repository's copy.
+- `clasp` is pinned to an exact version in the workflow and installed without
+  lifecycle scripts. Upgrade it deliberately.
 
 ## Form behavior
 
