@@ -48,13 +48,23 @@ function makeSheet(initial = []) {
 function makeEnv({
   rows = [],
   failLock = false,
-  props = { RESEND_API_KEY: "re_test_key" },
+  props = { RESEND_API_KEY: "re_test_key", PAYSTACK_SECRET_KEY: "sk_test_key" },
   status = 200,
   fetchThrows = false,
+  paystackStatus = 200,
+  paystackThrows = false,
 } = {}) {
   const sheet = makeSheet(rows);
   const requests = []; // every call made to Resend
-  const state = { status, fetchThrows, props: { ...props } };
+  const paystackCalls = []; // every call made to Paystack
+  const transactions = new Map(); // reference -> Paystack transaction data
+  const state = {
+    status,
+    fetchThrows,
+    paystackStatus,
+    paystackThrows,
+    props: { ...props },
+  };
   const cache = new Map();
   const logs = [];
 
@@ -98,6 +108,28 @@ function makeEnv({
     },
     UrlFetchApp: {
       fetch: (url, options) => {
+        if (url.startsWith("https://api.paystack.co/transaction/verify/")) {
+          paystackCalls.push({ url, options });
+          if (state.paystackThrows) throw new Error("DNS error");
+          const reference = decodeURIComponent(url.split("/").pop());
+          const data = transactions.get(reference);
+          const code =
+            state.paystackStatus !== 200
+              ? state.paystackStatus
+              : data
+                ? 200
+                : 404;
+          return {
+            getResponseCode: () => code,
+            getContentText: () =>
+              code === 200
+                ? json({ status: true, data })
+                : json({
+                    status: false,
+                    message: "Transaction reference not found",
+                  }),
+          };
+        }
         if (state.fetchThrows) throw new Error("DNS error");
         requests.push({ url, options, body: JSON.parse(options.payload) });
         return {
@@ -114,10 +146,28 @@ function makeEnv({
   vm.createContext(context);
   vm.runInContext(source, context);
 
+  // Registers a transaction Paystack will report as successful.
+  function addTx(reference, applicationId = valid.applicationId, patch = {}) {
+    transactions.set(reference, {
+      status: "success",
+      reference,
+      amount: 7000000,
+      currency: "NGN",
+      channel: "card",
+      paid_at: "2026-12-03T10:00:00.000Z",
+      customer: { email: "ada@example.com" },
+      metadata: { applicationId },
+      ...patch,
+    });
+  }
+  addTx("MAKA-test-0001");
+
   return {
     context,
     sheet,
     requests,
+    paystackCalls,
+    addTx,
     state,
     logs,
     core: Array.from(vm.runInContext("CORE_HEADERS", context)),
@@ -143,9 +193,20 @@ const valid = {
   dataConsent: "Yes",
   hp_field: "",
 };
-const pay = { ...valid, action: "payment_confirmation" };
+const pay = {
+  ...valid,
+  action: "paystack_payment",
+  reference: "MAKA-test-0001",
+};
 const paymentRequests = (env) =>
-  env.requests.filter((r) => /payment confirmation/.test(r.body.subject));
+  env.requests.filter((r) => /payment received/.test(r.body.subject));
+const alertsMatching = (env, pattern) =>
+  env.requests.filter((r) => pattern.test(r.body.subject));
+const webhook = (env, body) =>
+  env.context.doPost({
+    parameter: {},
+    postData: { type: "application/json", contents: json(body) },
+  }).text;
 const rejectionAlerts = (env) =>
   env.requests.filter((r) => /rejected a submission/.test(r.body.subject));
 
@@ -217,7 +278,7 @@ test("successful send stamps a plain timestamp and sends once", () => {
 
 // ---- failures become "Email pending" and are never lost
 for (const [name, options] of [
-  ["missing API key", { props: {} }],
+  ["missing Resend API key", { props: { PAYSTACK_SECRET_KEY: "sk_test_key" } }],
   ["Resend 403 (domain not verified)", { status: 403 }],
   ["Resend 401 (bad key)", { status: 401 }],
   ["Resend 429 (rate limit)", { status: 429 }],
@@ -254,7 +315,12 @@ test("sendPendingPaymentEmails sends only pending rows, once", () => {
   };
   env.state.status = 200;
   env.post(other);
-  env.post({ ...other, action: "payment_confirmation" });
+  env.addTx("MAKA-test-0002", other.applicationId);
+  env.post({
+    ...other,
+    action: "paystack_payment",
+    reference: "MAKA-test-0002",
+  });
   const before = paymentRequests(env).length;
   assert.equal(env.context.sendPendingPaymentEmails(), 1);
   assert.equal(paymentRequests(env).length, before + 1);
@@ -269,8 +335,9 @@ test("sendPendingPaymentEmails stops at the first failure", () => {
   const second = "cccccccc-0000-0000-0000-000000000000";
   env.post(valid);
   env.post(pay);
+  env.addTx("MAKA-test-0003", second);
   env.post({ ...valid, applicationId: second });
-  env.post({ ...pay, applicationId: second });
+  env.post({ ...pay, applicationId: second, reference: "MAKA-test-0003" });
   const before = env.requests.length;
   assert.equal(env.context.sendPendingPaymentEmails(), 0);
   assert.equal(env.requests.length, before + 1); // tried once, then stopped
@@ -291,7 +358,12 @@ test("valid registration appends row + ID, creates headers, sends no email", () 
   assert.equal(env.sheet.grid.length, 2);
   assert.equal(
     json(env.sheet.grid[0]),
-    json([...env.core, "Application ID", "Payment reported at"])
+    json([
+      ...env.core,
+      "Application ID",
+      "Payment verified at",
+      "Paystack reference",
+    ])
   );
   assert.equal(env.sheet.grid[1][3], "08031234567");
   assert.equal(env.sheet.grid[1][14], valid.applicationId);
@@ -365,7 +437,7 @@ test("payment with no prior row -> row created and email says so", () => {
   assert.equal(env.sheet.grid.length, 2);
   assert.match(
     paymentRequests(env)[0].body.text,
-    /was created from this payment notice/
+    /was created from this payment/
   );
 });
 test("lock timeout -> error and failure alert with details", () => {
@@ -391,7 +463,12 @@ test("old 14-column sheet is upgraded in place", () => {
   assert.equal(env.post(valid), "ok");
   assert.equal(
     json(env.sheet.grid[0]),
-    json([...core, "Application ID", "Payment reported at"])
+    json([
+      ...core,
+      "Application ID",
+      "Payment verified at",
+      "Paystack reference",
+    ])
   );
 });
 test("legacy 15-column sheet (opt-in column) still works", () => {
@@ -410,6 +487,199 @@ test("long text is truncated to 1000 characters", () => {
 test("no parameters -> rejected without crashing", () => {
   const env = makeEnv();
   assert.equal(env.context.doPost(undefined).text, "invalid_application_id");
+});
+
+// ---- Paystack verification
+test("payment is verified with Paystack using the secret key", () => {
+  const env = makeEnv();
+  env.post(valid);
+  env.post(pay);
+  assert.equal(env.paystackCalls.length, 1);
+  const call = env.paystackCalls[0];
+  assert.equal(
+    call.url,
+    "https://api.paystack.co/transaction/verify/MAKA-test-0001"
+  );
+  assert.equal(call.options.headers.Authorization, "Bearer sk_test_key");
+  assert.equal(call.options.muteHttpExceptions, true);
+});
+test("verified payment stamps time + reference and emails the admin once", () => {
+  const env = makeEnv();
+  env.post(valid);
+  env.post(pay);
+  assert.equal(env.sheet.grid[1][15], "2026-12-03T10:00:00.000Z");
+  assert.equal(env.sheet.grid[1][16], "MAKA-test-0001");
+  const email = paymentRequests(env);
+  assert.equal(email.length, 1);
+  assert.match(email[0].body.text, /Amount: ₦70,000/);
+  assert.match(email[0].body.text, /Paystack reference: MAKA-test-0001/);
+  assert.match(email[0].body.text, /Channel: card/);
+  assert.match(email[0].body.text, /Full name: Ada Obi/);
+});
+test("secret key never reaches the logs, emails or sheet", () => {
+  const env = makeEnv({ paystackStatus: 500 });
+  env.post(valid);
+  env.post(pay);
+  const everything = [
+    env.logs.join("\n"),
+    json(env.requests.map((r) => r.body)),
+    json(env.sheet.grid),
+  ].join("\n");
+  assert.ok(!everything.includes("sk_test_key"));
+});
+for (const [name, patch] of [
+  ["underpaid", { amount: 5000000 }],
+  ["wrong currency", { currency: "USD" }],
+]) {
+  test(`${name}: not recorded, admin alerted once`, () => {
+    const env = makeEnv();
+    env.addTx("MAKA-test-0001", valid.applicationId, patch);
+    env.post(valid);
+    env.post(pay);
+    env.post(pay);
+    assert.equal(env.sheet.grid[1][15] ?? "", "");
+    assert.equal(paymentRequests(env).length, 0);
+    assert.equal(alertsMatching(env, /needs review/).length, 1);
+  });
+}
+for (const status of ["failed", "abandoned"]) {
+  test(`${status} transaction: not recorded, no money alert`, () => {
+    const env = makeEnv();
+    env.addTx("MAKA-test-0001", valid.applicationId, { status });
+    env.post(valid);
+    assert.equal(env.post(pay), "ok");
+    assert.equal(env.sheet.grid[1][15] ?? "", "");
+    assert.equal(paymentRequests(env).length, 0);
+    assert.equal(
+      alertsMatching(env, /needs review|could not be verified/).length,
+      0
+    );
+  });
+}
+test("unknown reference: not recorded, treated as a rejected submission", () => {
+  const env = makeEnv();
+  env.post(valid);
+  env.post({ ...pay, reference: "MAKA-does-not-exist" });
+  assert.equal(env.sheet.grid[1][15] ?? "", "");
+  assert.equal(paymentRequests(env).length, 0);
+  assert.equal(rejectionAlerts(env).length, 1);
+});
+test("someone else's payment cannot confirm this application", () => {
+  const env = makeEnv();
+  env.addTx("MAKA-test-0009", "99999999-aaaa-bbbb-cccc-dddddddddddd");
+  env.post(valid);
+  env.post({ ...pay, reference: "MAKA-test-0009" });
+  assert.equal(env.sheet.grid[1][15] ?? "", "");
+  assert.equal(paymentRequests(env).length, 0);
+  assert.equal(alertsMatching(env, /needs review/).length, 1);
+});
+test("transaction without an application ID in metadata is refused", () => {
+  const env = makeEnv();
+  env.addTx("MAKA-test-0001", valid.applicationId, { metadata: null });
+  env.post(valid);
+  env.post(pay);
+  assert.equal(env.sheet.grid[1][15] ?? "", "");
+  assert.equal(alertsMatching(env, /needs review/).length, 1);
+});
+for (const [name, options] of [
+  ["missing secret key", { props: { RESEND_API_KEY: "re_k" } }],
+  ["Paystack 500", { paystackStatus: 500 }],
+  ["Paystack unreachable", { paystackThrows: true }],
+]) {
+  test(`${name}: nothing recorded, one "could not be verified" alert, retry works`, () => {
+    const env = makeEnv(options);
+    env.post(valid);
+    assert.equal(env.post(pay), "ok");
+    env.post({ ...pay, reference: "MAKA-test-0001" });
+    assert.equal(env.sheet.grid[1][15] ?? "", "");
+    assert.equal(alertsMatching(env, /could not be verified/).length, 1);
+    assert.match(
+      alertsMatching(env, /could not be verified/)[0].body.text,
+      /MAKA-test-0001/
+    );
+    // Once Paystack is reachable again the same request succeeds.
+    env.state.paystackStatus = 200;
+    env.state.paystackThrows = false;
+    env.state.props.PAYSTACK_SECRET_KEY = "sk_test_key";
+    env.post(pay);
+    assert.equal(env.sheet.grid[1][15], "2026-12-03T10:00:00.000Z");
+  });
+}
+test("invalid reference format is rejected before calling Paystack", () => {
+  const env = makeEnv();
+  assert.equal(
+    env.post({ ...pay, reference: "../../etc/passwd" }),
+    "invalid_reference"
+  );
+  assert.equal(env.post({ ...pay, reference: "" }), "invalid_reference");
+  assert.equal(env.paystackCalls.length, 0);
+});
+test("a second, different payment for a paid application alerts the admin", () => {
+  const env = makeEnv();
+  env.addTx("MAKA-test-0002");
+  env.post(valid);
+  env.post(pay);
+  env.post({ ...pay, reference: "MAKA-test-0002" });
+  assert.equal(env.sheet.grid[1][16], "MAKA-test-0001");
+  assert.equal(paymentRequests(env).length, 1);
+  assert.equal(alertsMatching(env, /second payment/).length, 1);
+});
+test("reference starting with a formula character is stored as text", () => {
+  const env = makeEnv();
+  env.addTx("=cmd-test-0001");
+  env.post(valid);
+  env.post({ ...pay, reference: "=cmd-test-0001" });
+  assert.equal(env.sheet.grid[1][16], "=cmd-test-0001");
+});
+
+// ---- Paystack webhook (JSON body, no signature available in Apps Script)
+const chargeSuccess = (reference = "MAKA-test-0001") => ({
+  event: "charge.success",
+  data: { reference, amount: 1, metadata: { applicationId: "forged-0000000" } },
+});
+test("webhook records a verified payment using Paystack's data, not the body's", () => {
+  const env = makeEnv();
+  env.post(valid);
+  assert.equal(webhook(env, chargeSuccess()), "ok");
+  assert.equal(env.sheet.grid[1][15], "2026-12-03T10:00:00.000Z");
+  assert.equal(env.sheet.grid[1][16], "MAKA-test-0001");
+  assert.equal(paymentRequests(env).length, 1);
+});
+test("webhook then browser notice (or the reverse) emails once", () => {
+  const env = makeEnv();
+  env.post(valid);
+  webhook(env, chargeSuccess());
+  env.post(pay);
+  assert.equal(paymentRequests(env).length, 1);
+});
+test("webhook for a payment with no sheet row alerts the admin", () => {
+  const env = makeEnv();
+  env.post({ ...valid, applicationId: "00000000-0000-0000-0000-000000000000" });
+  webhook(env, chargeSuccess());
+  assert.equal(paymentRequests(env).length, 0);
+  assert.equal(alertsMatching(env, /no application row/).length, 1);
+});
+test("webhook with an unknown reference or other event does nothing", () => {
+  const env = makeEnv();
+  env.post(valid);
+  webhook(env, chargeSuccess("MAKA-not-a-real-ref"));
+  webhook(env, {
+    event: "charge.failed",
+    data: { reference: "MAKA-test-0001" },
+  });
+  assert.equal(env.sheet.grid[1][15] ?? "", "");
+  assert.equal(paymentRequests(env).length, 0);
+});
+test("webhook with a malformed body is ignored without crashing", () => {
+  const env = makeEnv();
+  const text = env.context.doPost({
+    parameter: {},
+    postData: { type: "application/json", contents: "{not json" },
+  }).text;
+  assert.equal(text, "ignored");
+  assert.equal(webhook(env, { event: "charge.success" }), "ok");
+  assert.equal(webhook(env, chargeSuccess("../bad")), "ok");
+  assert.equal(env.paystackCalls.length, 0);
 });
 
 console.log(`\n${passed} passed, ${failed} failed`);

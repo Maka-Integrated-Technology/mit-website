@@ -23,6 +23,58 @@ does not need a separately hosted API server.
 7. Add the URL to the website's deployment environment as
    `VITE_BOOTCAMP_REGISTRATION_URL`, then rebuild and publish the website.
 
+## Set up payments (Paystack)
+
+The ₦70,000 tuition is paid through Paystack's checkout on the website. The
+browser never decides that a payment happened: after Paystack's popup reports
+success, the website sends the transaction reference to this script, which asks
+Paystack (with the secret key) whether that transaction really succeeded, for
+exactly ₦70,000 in NGN, and for this application. Only then is the row marked
+paid and the admin emailed.
+
+1. In the [Paystack dashboard](https://dashboard.paystack.com) open **Settings →
+   API Keys & Webhooks**. Use the **test** keys while testing.
+2. In Apps Script open **Project Settings → Script properties** and add
+   `PAYSTACK_SECRET_KEY` = the secret key (`sk_test_…`, later `sk_live_…`). **Never
+   put the secret key in `Code.gs`, the website or the repository.**
+3. Give the **public** key (`pk_test_…`, later `pk_live_…`) to the website build as
+   `VITE_PAYSTACK_PUBLIC_KEY`, next to `VITE_BOOTCAMP_REGISTRATION_URL`, and
+   rebuild. The public key is meant to be visible in the browser.
+4. Optional but recommended, **webhook** (covers an applicant who pays and then
+   closes the tab before the website can report it): in **Settings → API Keys &
+   Webhooks** set the **Test/Live Webhook URL** to the same `/exec` URL. Paystack
+   then calls the script itself on every successful charge.
+5. Test with Paystack's test card (`4084 0840 8408 4081`, any future expiry, any CVV,
+   PIN `0000`, OTP `123456`), then check the Applications sheet and the admin inbox.
+
+When going live, replace **both** keys with the live ones (the secret key in
+Script properties, the public key in the website build) and set the webhook URL
+under the **Live** tab.
+
+The sheet gets two columns at the end: **Payment verified at** (Paystack's
+payment time) and **Paystack reference**. Use the reference to find the
+transaction in the Paystack dashboard.
+
+Things to know:
+
+- The amount is fixed in code (`TUITION_KOBO` in `Code.gs`, `TUITION_KOBO` in
+  `app/routes/bootcamp/_sections/paystack.ts`). Change both together. Paystack
+  fees are paid by Maka Tech: the applicant is charged exactly ₦70,000.
+- **The webhook is not signature-checked.** Apps Script cannot read request
+  headers, so `x-paystack-signature` is unavailable. This is safe because nothing
+  in the webhook body is trusted: only the reference is used and the transaction
+  is fetched from Paystack again. Paystack may show the webhook delivery as
+  failed (Apps Script answers with a redirect), but the script has already
+  processed it.
+- The admin is emailed when something needs a human: a payment with the wrong
+  amount or for another application, a second payment for an application that is
+  already paid (refund one), a payment whose application is missing from the
+  sheet, or Paystack could not be reached (at most one such email per hour). Such
+  a payment is not marked paid, so check the Paystack dashboard.
+- A transaction that failed or was abandoned is simply not recorded.
+- Rows from the old bank-transfer flow keep their **Payment reported at** column,
+  which is no longer written.
+
 ## Set up email (Resend)
 
 Payment notices and alerts are sent through [Resend](https://resend.com), not
@@ -65,8 +117,8 @@ it in Resend and create a new one.
 
 The script writes to the `Applications` tab of the supplied spreadsheet. It
 creates the header row on the first valid submission only if that tab is empty.
-The first 14 columns are fixed. The script adds two more header cells, **Application ID**
-and **Payment reported at**, to the end of an existing header row if they are missing,
+The first 14 columns are fixed. The script adds three more header cells, **Application ID**,
+**Payment verified at** and **Paystack reference**, to the end of an existing header row if they are missing,
 so sheets from earlier versions upgrade themselves. Do not rename, reorder or
 delete the first 14 columns: the script refuses to write if they change.
 Do not publish or share the response sheet with applicants.
@@ -146,14 +198,14 @@ After that, every merge to `main` that changes the script deploys it.
 The site submits as `application/x-www-form-urlencoded` using `no-cors`, which
 lets the browser send requests to Google's cross-origin web app without
 exposing spreadsheet credentials in client code. After registration is saved,
-the applicant sees the ₦70,000 tuition instructions for UBA account 1031747948
-(Maka Integrated Technology Limited). Selecting **I have paid** sends a second
-request to Apps Script, which emails the submission details to
-`makatechlimited@gmail.com` for manual transfer verification.
+the applicant can pay the ₦70,000 tuition with Paystack (see **Set up payments**).
+When the payment succeeds, the website sends a second request with the Paystack
+reference, and Apps Script verifies it with Paystack before emailing the
+submission details to `makatechlimited@gmail.com`.
 
 Because the browser cannot read the cross-origin response in `no-cors` mode,
 the website can confirm that the request was dispatched, but cannot confirm
-that Google Sheets saved the row or that the email was sent. Check the
+that Google Sheets saved the row or that the payment was verified. Check the
 Applications sheet and the admin inbox after deployment. Sent emails also
 appear in the Resend dashboard under Emails.
 
@@ -165,10 +217,10 @@ in sync with `application-form.tsx`.
 
 Each application carries a browser-generated **Application ID**. A repeated
 registration with the same ID is ignored, so retries never create duplicates.
-The payment notice finds the row by ID and fills **Payment reported at**; the
+A verified payment finds the row by ID (it is also stored in the Paystack
+transaction) and fills **Payment verified at** and **Paystack reference**; the
 admin email is sent only once per application. If the registration never
-reached the sheet, the payment notice creates the row so the applicant is not
-lost. Phone numbers are stored as text so a leading zero is kept.
+reached the sheet, the payment creates the row so the applicant is not lost. Phone numbers are stored as text so a leading zero is kept.
 
 The browser cannot see failures, so the script emails the admin in two cases:
 
@@ -180,12 +232,12 @@ The browser cannot see failures, so the script emails the admin in two cases:
   rejection is also logged under **Executions** in Apps Script.
 
 If an email cannot be sent (Resend is down, the key is missing or wrong, the
-domain is not verified, or Resend's daily limit is reached), the payment notice
-is still recorded in the sheet as `Email pending — <time>` instead of being
-lost. The applicant's retry, or running `sendPendingPaymentEmails` (by hand, or
+domain is not verified, or Resend's daily limit is reached), the payment is
+still recorded in the sheet as `Email pending — <time>` instead of being
+lost. A repeat of the payment request, or running `sendPendingPaymentEmails` (by hand, or
 from a time-driven trigger under **Triggers**), sends those emails once sending
 works again. Every failed send is logged under **Executions** with Resend's
 status code. Resend's free plan allows 100 emails a day.
 
-The payment notice is an applicant's self-report only; an admin must verify the
-transfer before confirming registration.
+A payment is recorded only after Paystack confirms it, so an applicant cannot
+mark themselves as paid. An admin still confirms the registration itself.

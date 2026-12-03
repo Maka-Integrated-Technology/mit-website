@@ -19,6 +19,10 @@ ENV VITE_SITE_URL=$VITE_SITE_URL
 # Without it the bootcamp form is disabled in the built site.
 ARG VITE_BOOTCAMP_REGISTRATION_URL=
 ENV VITE_BOOTCAMP_REGISTRATION_URL=$VITE_BOOTCAMP_REGISTRATION_URL
+# Paystack PUBLIC key (pk_test_... or pk_live_...). Without it the bootcamp
+# payment button reports that online payment is unavailable.
+ARG VITE_PAYSTACK_PUBLIC_KEY=
+ENV VITE_PAYSTACK_PUBLIC_KEY=$VITE_PAYSTACK_PUBLIC_KEY
 RUN npm run build
 
 FROM node:20-alpine
