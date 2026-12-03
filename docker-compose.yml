@@ -19,6 +19,7 @@ services:
       context: .
       args:
         VITE_BOOTCAMP_REGISTRATION_URL: ${VITE_BOOTCAMP_REGISTRATION_URL:-}
+        VITE_PAYSTACK_PUBLIC_KEY: ${VITE_PAYSTACK_PUBLIC_KEY:-}
         VITE_SITE_URL: ${VITE_SITE_URL:-https://makatechlimited.com}
     ports:
       - "3000:3000"

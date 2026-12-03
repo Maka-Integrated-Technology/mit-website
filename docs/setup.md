@@ -23,10 +23,12 @@ cp .env.example .env.local
 
 The template reads the following variable (client-side, prefixed with `VITE_`):
 
-| Variable            | Required | Description                                                                                                                                                              |
-| ------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `VITE_API_BASE_URL` | Yes      | Base URL for all API requests. Read by `app/lib/config/axios.ts`.                                                                                                        |
-| `VITE_SITE_URL`     | No       | Public site origin (e.g. `https://example.com`, no trailing slash). Used by `app/lib/utils/seo.ts` for canonical and Open Graph URLs; those tags are omitted when unset. |
+| Variable                         | Required | Description                                                                                                                                                                                                       |
+| -------------------------------- | -------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `VITE_API_BASE_URL`              | Yes      | Base URL for all API requests. Read by `app/lib/config/axios.ts`.                                                                                                                                                 |
+| `VITE_SITE_URL`                  | No       | Public site origin (e.g. `https://example.com`, no trailing slash). Used by `app/lib/utils/seo.ts` for canonical and Open Graph URLs; those tags are omitted when unset.                                          |
+| `VITE_BOOTCAMP_REGISTRATION_URL` | No       | Apps Script web app `/exec` URL that receives bootcamp applications and Paystack payment notices. The form is disabled without it. See `scripts/bootcamp-registration/README.md`.                                 |
+| `VITE_PAYSTACK_PUBLIC_KEY`       | No       | Paystack **public** key (`pk_test_…` or `pk_live_…`) for the bootcamp tuition payment. Safe in the browser; the secret key never goes here. Without it the pay button reports that online payment is unavailable. |
 
 ## Development server
 

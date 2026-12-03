@@ -40,9 +40,10 @@ const EQUIPMENT_OPTIONS = [
   "I need support with both",
 ];
 
-// The first columns are fixed. "Application ID" and "Payment reported at" are
-// located by header name and added to the end of the header row if missing, so
-// sheets created by earlier versions of this script keep working.
+// The first columns are fixed. The three columns below are located by header
+// name and added to the end of the header row if missing, so sheets created by
+// earlier versions of this script keep working. (Older sheets may also hold a
+// "Payment reported at" column from the bank-transfer flow; it is left alone.)
 const CORE_HEADERS = [
   "Submitted at",
   "Full name",
@@ -60,7 +61,18 @@ const CORE_HEADERS = [
   "Application data consent",
 ];
 const ID_HEADER = "Application ID";
-const PAID_HEADER = "Payment reported at";
+const PAID_HEADER = "Payment verified at";
+const REFERENCE_HEADER = "Paystack reference";
+
+// Tuition is charged through Paystack. The amount is checked here against what
+// Paystack actually collected, never against what the browser claims. Keep it
+// in sync with TUITION_KOBO in app/routes/bootcamp/_sections/paystack.ts.
+const TUITION_KOBO = 7000000; // ₦70,000
+const TUITION_CURRENCY = "NGN";
+// The Paystack secret key (sk_test_… or sk_live_…) is read from the Script
+// Property PAYSTACK_SECRET_KEY, never from this file.
+const PAYSTACK_VERIFY_URL = "https://api.paystack.co/transaction/verify/";
+const REFERENCE_PATTERN = /^[A-Za-z0-9.=-]{8,100}$/;
 
 const SPREADSHEET_ID = "1Bs96kxMjeZ1j05RF4zkyCW1kvnlcVNsg4ZNg7QMyMm4";
 const SHEET_NAME = "Applications";
@@ -93,6 +105,9 @@ function doPost(event) {
     // Hidden field that real visitors never fill in. Applies to every action.
     if (parameters.hp_field) return response_("ok");
 
+    // Paystack's webhook sends a JSON body instead of form fields.
+    if (isJsonRequest_(event)) return handlePaystackWebhook_(event, parameters);
+
     const parsed = parseApplicant_(parameters);
     if (parsed.error) {
       // The website cannot see this response, so make the rejection visible.
@@ -100,8 +115,13 @@ function doPost(event) {
       return response_(parsed.error);
     }
 
-    if (parameters.action === "payment_confirmation") {
-      return handlePaymentConfirmation_(parsed.applicant);
+    if (parameters.action === "paystack_payment") {
+      const reference = clean_(parameters.reference, 100);
+      if (!REFERENCE_PATTERN.test(reference)) {
+        reportRejection_("invalid_reference", parameters);
+        return response_("invalid_reference");
+      }
+      return handlePayment_(parsed.applicant, reference, parameters);
     }
     return handleRegistration_(parsed.applicant);
   } catch (error) {
@@ -109,6 +129,14 @@ function doPost(event) {
     notifyFailure_(error, parameters);
     return response_("error");
   }
+}
+
+function isJsonRequest_(event) {
+  return !!(
+    event &&
+    event.postData &&
+    /json/i.test(String(event.postData.type || ""))
+  );
 }
 
 function parseApplicant_(parameters) {
@@ -178,36 +206,300 @@ function handleRegistration_(applicant) {
   });
 }
 
-function handlePaymentConfirmation_(applicant) {
+// Called by the website after Paystack's checkout reports success, and by
+// Paystack's own webhook. Neither is trusted: the payment is re-fetched from
+// Paystack with the secret key and only a verified, full-amount payment is
+// recorded. `applicant` is null for webhook calls.
+function handlePayment_(applicant, reference, parameters) {
+  const check = verifyPayment_(reference);
+  if (!check.ok) {
+    reportPaymentProblem_(check, reference, parameters);
+    return response_("ok");
+  }
+
+  const applicationId = check.applicationId;
+  if (applicant && applicant.applicationId !== applicationId) {
+    reportPaymentProblem_(
+      {
+        kind: "mismatch",
+        detail:
+          "The payment belongs to application " +
+          applicationId +
+          " but was reported for " +
+          applicant.applicationId +
+          ".",
+      },
+      reference,
+      parameters
+    );
+    return response_("ok");
+  }
+
   return withApplicationsSheet_(function (sheet, columns) {
-    let row = findRowById_(sheet, columns, applicant.applicationId);
+    let row = findRowById_(sheet, columns, applicationId);
     let rowNote = "Sheet row " + row + " matched this application ID.";
 
     if (!row) {
+      if (!applicant) {
+        // A webhook for a payment whose registration never reached the sheet.
+        alertOnce_(
+          "pay_norow_" + reference,
+          "Bootcamp payment with no application row",
+          paymentProblemText_(
+            "Paystack confirms a payment, but the Applications sheet has no row for it.",
+            reference,
+            applicationId,
+            check.data
+          )
+        );
+        return response_("ok");
+      }
       // The registration request never reached the sheet, so recover it here.
       row = appendApplicant_(sheet, columns, applicant);
       rowNote =
         "No sheet row matched this application ID, so row " +
         row +
-        " was created from this payment notice.";
+        " was created from this payment.";
     }
 
     const paidCell = sheet.getRange(row, columns.paid);
+    const referenceCell = sheet.getRange(row, columns.reference);
     const existing = String(paidCell.getValue() || "");
-    // Already reported and emailed. A pending marker means the email still
+    const storedReference = String(referenceCell.getValue() || "");
+
+    // Already recorded and emailed. A pending marker means the email still
     // needs sending, so a retry is allowed through.
     if (existing && existing.indexOf(EMAIL_PENDING) !== 0) {
+      if (storedReference && storedReference !== reference) {
+        alertOnce_(
+          "pay_double_" + reference,
+          "Bootcamp: second payment for one application",
+          paymentProblemText_(
+            "This application was already paid with reference " +
+              storedReference +
+              ". This second payment may need a refund.",
+            reference,
+            applicationId,
+            check.data
+          )
+        );
+      }
       return response_("ok");
     }
 
-    const reportedAt = new Date().toISOString();
-    const sent = sendPaymentEmail_(applicant, rowNote, reportedAt);
+    const verifiedAt =
+      clean_(check.data.paid_at, 40) || new Date().toISOString();
+    referenceCell.setValue(safeCell_(reference));
+
+    const sent = sendPaymentEmail_(
+      readApplicant_(sheet, columns, row),
+      paymentDetails_(reference, check.data),
+      rowNote,
+      verifiedAt
+    );
     // If the email failed, mark the row so the payment is still visible in the
     // sheet and can be emailed later without being lost.
-    paidCell.setValue(sent ? reportedAt : EMAIL_PENDING + reportedAt);
+    paidCell.setValue(sent ? verifiedAt : EMAIL_PENDING + verifiedAt);
 
     return response_("ok");
   });
+}
+
+// Paystack POSTs JSON to this web app when a charge succeeds. Apps Script does
+// not expose request headers, so the x-paystack-signature header cannot be
+// checked. That is safe here because nothing in the body is trusted: only the
+// reference is used, and the transaction is fetched from Paystack again.
+function handlePaystackWebhook_(event, parameters) {
+  let body = null;
+  try {
+    body = JSON.parse(event.postData.contents);
+  } catch (error) {
+    return response_("ignored");
+  }
+  if (!body || body.event !== "charge.success" || !body.data) {
+    return response_("ok");
+  }
+  const reference = clean_(body.data.reference, 100);
+  if (!REFERENCE_PATTERN.test(reference)) return response_("ok");
+  return handlePayment_(null, reference, parameters);
+}
+
+// Asks Paystack what really happened to a transaction. Returns
+// { ok: true, data, applicationId } for a successful, full-amount NGN payment,
+// otherwise { ok: false, kind, detail } where kind is:
+//   unverifiable  Paystack could not be asked (no key, outage, bad response)
+//   not_paid      the transaction does not exist or did not succeed
+//   mismatch      money was taken, but not what this application expects
+function verifyPayment_(reference) {
+  let status = 0;
+  let text = "";
+  try {
+    const key = PropertiesService.getScriptProperties().getProperty(
+      "PAYSTACK_SECRET_KEY"
+    );
+    if (!key) {
+      console.error("PAYSTACK_SECRET_KEY script property is not set");
+      return {
+        ok: false,
+        kind: "unverifiable",
+        detail: "PAYSTACK_SECRET_KEY is not set",
+      };
+    }
+    const response = UrlFetchApp.fetch(
+      PAYSTACK_VERIFY_URL + encodeURIComponent(reference),
+      {
+        method: "get",
+        headers: { Authorization: "Bearer " + key },
+        muteHttpExceptions: true,
+      }
+    );
+    status = response.getResponseCode();
+    text = String(response.getContentText());
+  } catch (error) {
+    console.error(error);
+    return { ok: false, kind: "unverifiable", detail: String(error) };
+  }
+
+  if (status === 404) {
+    return {
+      ok: false,
+      kind: "not_paid",
+      detail: "Paystack has no transaction with this reference",
+    };
+  }
+
+  let body = null;
+  try {
+    body = JSON.parse(text);
+  } catch (error) {
+    body = null;
+  }
+  if (status !== 200 || !body || body.status !== true || !body.data) {
+    console.error("Paystack verify failed (" + status + ")");
+    return {
+      ok: false,
+      kind: "unverifiable",
+      detail: "Paystack answered " + status + ": " + text.slice(0, 300),
+    };
+  }
+
+  const data = body.data;
+  if (data.status !== "success") {
+    return {
+      ok: false,
+      kind: "not_paid",
+      detail: "Transaction status is " + clean_(data.status, 30),
+    };
+  }
+  if (
+    Number(data.amount) !== TUITION_KOBO ||
+    data.currency !== TUITION_CURRENCY
+  ) {
+    return {
+      ok: false,
+      kind: "mismatch",
+      detail:
+        "Paystack collected " +
+        clean_(data.amount, 20) +
+        " " +
+        clean_(data.currency, 10) +
+        " (kobo); the tuition is " +
+        TUITION_KOBO +
+        " " +
+        TUITION_CURRENCY +
+        ".",
+    };
+  }
+  const metadata =
+    data.metadata && typeof data.metadata === "object" ? data.metadata : {};
+  const applicationId = clean_(metadata.applicationId, 64);
+  if (!/^[A-Za-z0-9-]{8,64}$/.test(applicationId)) {
+    return {
+      ok: false,
+      kind: "mismatch",
+      detail: "The transaction carries no application ID in its metadata.",
+    };
+  }
+  return { ok: true, data: data, applicationId: applicationId };
+}
+
+function paymentDetails_(reference, data) {
+  return {
+    reference: reference,
+    amount: Number(data.amount) / 100,
+    channel: singleLine_(data.channel, 30),
+    customerEmail: singleLine_(
+      data.customer && data.customer.email ? data.customer.email : "",
+      254
+    ),
+  };
+}
+
+// Tells the admin about a payment that could not be recorded. A transaction
+// Paystack does not know or did not complete is only logged and counted as a
+// rejected submission. Anything where money may have moved is emailed.
+function reportPaymentProblem_(check, reference, parameters) {
+  console.error("Payment not recorded (" + check.kind + "): " + check.detail);
+  if (check.kind === "not_paid") {
+    reportRejection_("payment_" + check.kind, parameters || {});
+    return;
+  }
+  const text = paymentProblemText_(
+    check.detail,
+    reference,
+    clean_((parameters || {}).applicationId, 64),
+    null
+  );
+  if (check.kind === "mismatch") {
+    alertOnce_(
+      "pay_mismatch_" + reference,
+      "Bootcamp payment needs review",
+      text
+    );
+  } else {
+    // Paystack could not be asked. One email an hour is enough to act on and
+    // keeps a broken key or an outage from flooding the inbox.
+    alertOnce_(
+      "pay_unverifiable",
+      "Bootcamp payment could not be verified — action needed",
+      text
+    );
+  }
+}
+
+function paymentProblemText_(problem, reference, applicationId, data) {
+  const lines = [
+    problem,
+    "",
+    "Paystack reference: " + reference,
+    "Application ID: " + (applicationId || "(unknown)"),
+  ];
+  if (data) {
+    lines.push(
+      "Amount: " + Number(data.amount) / 100 + " " + clean_(data.currency, 10),
+      "Customer email: " +
+        singleLine_(data.customer && data.customer.email, 254),
+      "Paid at: " + clean_(data.paid_at, 40)
+    );
+  }
+  lines.push(
+    "",
+    "Find the transaction in the Paystack dashboard (Transactions, search the",
+    "reference) and add the applicant to the Applications sheet by hand if needed."
+  );
+  return lines.join("\n");
+}
+
+// Emails the admin at most once per key per hour.
+function alertOnce_(cacheKey, subject, text) {
+  try {
+    const cache = CacheService.getScriptCache();
+    if (cache.get(cacheKey)) return;
+    cache.put(cacheKey, "1", REJECTION_ALERT_SECONDS);
+    sendEmail_({ subject: subject, text: text });
+  } catch (error) {
+    console.error(error);
+  }
 }
 
 // Emails the admin for every row marked "Email pending". Run it by hand, or
@@ -223,22 +515,14 @@ function sendPendingPaymentEmails() {
       const value = String(paidCell.getValue() || "");
       if (value.indexOf(EMAIL_PENDING) !== 0) continue;
 
-      const v = sheet.getRange(row, 1, 1, CORE_HEADERS.length).getValues()[0];
       const reportedAt = value.slice(EMAIL_PENDING.length);
       const delivered = sendPaymentEmail_(
+        readApplicant_(sheet, columns, row),
         {
-          applicationId: String(sheet.getRange(row, columns.id).getValue()),
-          fullName: String(v[1]),
-          email: String(v[2]),
-          phone: String(v[3]),
-          location: String(v[4]),
-          track: String(v[5]),
-          currentStatus: String(v[6]),
-          experience: String(v[7]),
-          motivation: String(v[8]),
-          goal: String(v[9]),
-          availability: String(v[10]),
-          equipment: String(v[11]),
+          reference: String(sheet.getRange(row, columns.reference).getValue()),
+          amount: TUITION_KOBO / 100,
+          channel: "",
+          customerEmail: "",
         },
         "Sent later from sheet row " + row + " (it could not be sent earlier).",
         reportedAt
@@ -251,11 +535,29 @@ function sendPendingPaymentEmails() {
   });
 }
 
+function readApplicant_(sheet, columns, row) {
+  const v = sheet.getRange(row, 1, 1, CORE_HEADERS.length).getValues()[0];
+  return {
+    applicationId: String(sheet.getRange(row, columns.id).getValue()),
+    fullName: String(v[1]),
+    email: String(v[2]),
+    phone: String(v[3]),
+    location: String(v[4]),
+    track: String(v[5]),
+    currentStatus: String(v[6]),
+    experience: String(v[7]),
+    motivation: String(v[8]),
+    goal: String(v[9]),
+    availability: String(v[10]),
+    equipment: String(v[11]),
+  };
+}
+
 // Returns true when Resend accepted the email.
-function sendPaymentEmail_(applicant, rowNote, reportedAt) {
+function sendPaymentEmail_(applicant, payment, rowNote, verifiedAt) {
   return sendEmail_({
-    subject: "Bootcamp payment confirmation requested — " + applicant.fullName,
-    text: paymentEmailBody_(applicant, rowNote, reportedAt),
+    subject: "Bootcamp payment received — " + applicant.fullName,
+    text: paymentEmailBody_(applicant, payment, rowNote, verifiedAt),
     replyTo: applicant.email,
   }).ok;
 }
@@ -313,13 +615,15 @@ function sendTestEmail() {
   return result;
 }
 
-function paymentEmailBody_(applicant, rowNote, reportedAt) {
+function paymentEmailBody_(applicant, payment, rowNote, verifiedAt) {
   return [
-    "An applicant has reported paying the Maka Tech Bootcamp tuition.",
-    "Please verify the transfer before confirming the registration.",
+    "An applicant paid the Maka Tech Bootcamp tuition through Paystack.",
+    "Paystack confirmed the payment, so no manual transfer check is needed.",
     "",
-    "Payment: ₦70,000 to UBA, account 1031747948",
-    "Account name: Maka Integrated Technology Limited",
+    "Amount: ₦" + String(payment.amount).replace(/\B(?=(\d{3})+(?!\d))/g, ","),
+    "Paystack reference: " + payment.reference,
+    payment.channel ? "Channel: " + payment.channel : "",
+    payment.customerEmail ? "Paystack customer: " + payment.customerEmail : "",
     "",
     "Application ID: " + applicant.applicationId,
     rowNote,
@@ -337,8 +641,13 @@ function paymentEmailBody_(applicant, rowNote, reportedAt) {
     "Availability: " + applicant.availability,
     "Laptop and internet access: " + applicant.equipment,
     "",
-    "Payment notice received: " + reportedAt,
-  ].join("\n");
+    "Payment verified: " + verifiedAt,
+  ]
+    .filter(function (line, index, lines) {
+      // Drop the optional lines above when empty, but keep intentional blanks.
+      return line !== "" || lines[index - 1] !== "" || index === 0;
+    })
+    .join("\n");
 }
 
 function withApplicationsSheet_(callback) {
@@ -354,12 +663,19 @@ function withApplicationsSheet_(callback) {
   }
 }
 
-// Returns the 1-based columns of the application ID and payment timestamp.
+// Returns the 1-based columns of the application ID, the payment verification
+// time, and the Paystack reference.
 function ensureHeaders_(sheet) {
   if (sheet.getLastRow() === 0) {
-    sheet.appendRow(CORE_HEADERS.concat([ID_HEADER, PAID_HEADER]));
+    sheet.appendRow(
+      CORE_HEADERS.concat([ID_HEADER, PAID_HEADER, REFERENCE_HEADER])
+    );
     sheet.setFrozenRows(1);
-    return { id: CORE_HEADERS.length + 1, paid: CORE_HEADERS.length + 2 };
+    return {
+      id: CORE_HEADERS.length + 1,
+      paid: CORE_HEADERS.length + 2,
+      reference: CORE_HEADERS.length + 3,
+    };
   }
 
   const width = Math.max(sheet.getLastColumn(), CORE_HEADERS.length);
@@ -382,7 +698,11 @@ function ensureHeaders_(sheet) {
     return lastUsed;
   }
 
-  return { id: columnFor(ID_HEADER), paid: columnFor(PAID_HEADER) };
+  return {
+    id: columnFor(ID_HEADER),
+    paid: columnFor(PAID_HEADER),
+    reference: columnFor(REFERENCE_HEADER),
+  };
 }
 
 function findRowById_(sheet, columns, applicationId) {

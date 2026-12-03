@@ -4,16 +4,13 @@ import * as Yup from "yup";
 import { ArrowRight, CheckCircle2, LockKeyhole } from "lucide-react";
 import { Button } from "~/components/ui/button";
 import { Checkbox } from "~/components/ui/checkbox";
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from "~/components/ui/dialog";
 import { Input } from "~/components/ui/input";
 import { BOOTCAMP_TRACKS } from "./bootcamp-data";
+import {
+  PAYSTACK_PUBLIC_KEY,
+  TUITION_NAIRA,
+  openPaystackCheckout,
+} from "./paystack";
 
 const TRACKS = BOOTCAMP_TRACKS.flatMap((group) => group.tracks);
 const CURRENT_STATUSES = [
@@ -43,7 +40,7 @@ const EQUIPMENT_OPTIONS = [
 const REGISTRATION_URL = import.meta.env.VITE_BOOTCAMP_REGISTRATION_URL?.trim();
 
 type SubmissionState = "idle" | "success" | "error";
-type PaymentNoticeState = "idle" | "sent" | "error";
+type PaymentState = "unpaid" | "paid";
 
 type ApplicationValues = {
   fullName: string;
@@ -347,8 +344,8 @@ function FieldError({
 }
 
 // Identifies one application across the registration request, any retry, and
-// the payment notice, so the sheet never holds duplicates and the admin can
-// match a payment to its row.
+// the Paystack payment (it travels in the transaction metadata), so the sheet
+// never holds duplicates and a payment always lands on the right row.
 function createApplicationId() {
   return typeof crypto !== "undefined" && "randomUUID" in crypto
     ? crypto.randomUUID()
@@ -400,14 +397,19 @@ async function submitApplication(
   }
 }
 
-async function notifyPaymentSubmitted(
+// Tells the Apps Script a Paystack payment finished. The script does not trust
+// this: it asks Paystack whether the reference was really paid, for the full
+// amount, before recording anything.
+async function notifyPaymentCompleted(
   values: ApplicationValues,
-  applicationId: string
+  applicationId: string,
+  reference: string
 ) {
   if (!REGISTRATION_URL) throw new Error("Registration endpoint is missing");
 
   const payload = new URLSearchParams({
-    action: "payment_confirmation",
+    action: "paystack_payment",
+    reference,
     applicationId,
     fullName: values.fullName.trim(),
     email: values.email.trim(),
@@ -420,8 +422,8 @@ async function notifyPaymentSubmitted(
     goal: values.goal.trim(),
     availability: values.availability,
     equipment: values.equipment,
-    tuitionAcknowledged: values.tuitionAcknowledged ? "Yes" : "No",
-    dataConsent: values.dataConsent ? "Yes" : "No",
+    tuitionAcknowledged: values.tuitionAcknowledged ? "Yes" : "",
+    dataConsent: values.dataConsent ? "Yes" : "",
   });
 
   await fetch(REGISTRATION_URL, {
@@ -434,26 +436,57 @@ async function notifyPaymentSubmitted(
 export default function ApplicationForm() {
   const [submissionState, setSubmissionState] =
     useState<SubmissionState>("idle");
-  const [paymentModalOpen, setPaymentModalOpen] = useState(false);
-  const [paymentNoticeState, setPaymentNoticeState] =
-    useState<PaymentNoticeState>("idle");
-  const [isSendingPaymentNotice, setIsSendingPaymentNotice] = useState(false);
+  const [paymentState, setPaymentState] = useState<PaymentState>("unpaid");
+  const [paidReference, setPaidReference] = useState<string | null>(null);
+  const [isPaying, setIsPaying] = useState(false);
+  const [paymentError, setPaymentError] = useState<string | null>(null);
+  const [confirmationFailed, setConfirmationFailed] = useState(false);
   const [submittedValues, setSubmittedValues] =
     useState<ApplicationValues | null>(null);
   const [applicationId] = useState(createApplicationId);
 
-  async function handlePaymentConfirmation() {
-    if (!submittedValues || isSendingPaymentNotice) return;
-
-    setIsSendingPaymentNotice(true);
+  // The payment itself already succeeded at Paystack. This only tells our
+  // sheet about it, so it can be retried without charging anyone again.
+  async function confirmPayment(reference: string) {
+    if (!submittedValues) return;
+    setConfirmationFailed(false);
     try {
-      await notifyPaymentSubmitted(submittedValues, applicationId);
-      setPaymentNoticeState("sent");
-      setPaymentModalOpen(false);
+      await notifyPaymentCompleted(submittedValues, applicationId, reference);
     } catch {
-      setPaymentNoticeState("error");
+      setConfirmationFailed(true);
+    }
+  }
+
+  async function handlePay() {
+    if (!submittedValues || isPaying) return;
+
+    if (!PAYSTACK_PUBLIC_KEY) {
+      setPaymentError(
+        "Online payment is not available right now. Please email info@makatechlimited.com."
+      );
+      return;
+    }
+
+    setPaymentError(null);
+    setIsPaying(true);
+    try {
+      const result = await openPaystackCheckout({
+        applicationId,
+        email: submittedValues.email.trim(),
+        fullName: submittedValues.fullName.trim(),
+        track: submittedValues.track,
+      });
+      if (result.status === "success") {
+        setPaidReference(result.reference);
+        setPaymentState("paid");
+        await confirmPayment(result.reference);
+      }
+    } catch {
+      setPaymentError(
+        "We could not open the payment window. Please try again or email info@makatechlimited.com."
+      );
     } finally {
-      setIsSendingPaymentNotice(false);
+      setIsPaying(false);
     }
   }
 
@@ -465,33 +498,70 @@ export default function ApplicationForm() {
             <CheckCircle2 className="size-7" />
           </span>
           <p className="text-primary text-sm font-semibold">
-            Application received
+            {paymentState === "paid"
+              ? "Payment received"
+              : "Application received"}
           </p>
           <h3 className="mt-3 text-3xl font-bold tracking-tight">
-            Thanks for applying.
+            {paymentState === "paid" ? "You are in." : "Thanks for applying."}
           </h3>
-          <p className="text-muted-foreground mt-4 max-w-lg leading-relaxed">
-            Your application is saved. Pay the ₦70,000 tuition using the account
-            details, then let us know so our team can confirm your payment.
-          </p>
-          {paymentNoticeState === "sent" && (
-            <p className="text-primary mt-5 text-sm font-medium">
-              Your payment notice was submitted. Maka Tech will verify the
-              transfer and contact you by email or WhatsApp.
-            </p>
-          )}
-          <Button
-            className="mt-6 rounded-full px-7"
-            onClick={() => setPaymentModalOpen(true)}
-            variant={paymentNoticeState === "sent" ? "outline" : "default"}
-          >
-            View payment details
-          </Button>
-          {paymentNoticeState === "error" && (
-            <FieldError alert>
-              We could not send the payment notice. Please try again or email
-              info@makatechlimited.com.
-            </FieldError>
+          {paymentState === "paid" ? (
+            <>
+              <p className="text-muted-foreground mt-4 max-w-lg leading-relaxed">
+                Your ₦{TUITION_NAIRA.toLocaleString("en-NG")} tuition was paid
+                successfully. Maka Tech will confirm your registration by email
+                or WhatsApp. Paystack also emails you a receipt.
+              </p>
+              {paidReference && (
+                <p className="text-muted-foreground mt-3 text-sm">
+                  Payment reference:{" "}
+                  <span className="text-foreground font-mono">
+                    {paidReference}
+                  </span>
+                </p>
+              )}
+              {confirmationFailed && paidReference && (
+                <div className="mt-5 max-w-lg">
+                  <FieldError alert>
+                    Your payment went through, but we could not update our
+                    records. Please try again. You will not be charged twice.
+                  </FieldError>
+                  <Button
+                    className="mt-3 rounded-full px-7"
+                    onClick={() => confirmPayment(paidReference)}
+                    variant="outline"
+                  >
+                    Retry confirmation
+                  </Button>
+                </div>
+              )}
+            </>
+          ) : (
+            <>
+              <p className="text-muted-foreground mt-4 max-w-lg leading-relaxed">
+                Your application is saved. Pay the ₦
+                {TUITION_NAIRA.toLocaleString("en-NG")} tuition securely with
+                Paystack (card, bank transfer or USSD) to confirm your
+                registration.
+              </p>
+              <Button
+                className="mt-6 rounded-full px-7"
+                isLoading={isPaying}
+                onClick={handlePay}
+              >
+                Pay ₦{TUITION_NAIRA.toLocaleString("en-NG")} with Paystack
+              </Button>
+              <p className="text-muted-foreground mt-3 flex items-center gap-1.5 text-xs">
+                <LockKeyhole className="size-3.5" />
+                Payments are processed by Paystack. We never see your card
+                details.
+              </p>
+              {paymentError && (
+                <div className="mt-3 max-w-lg">
+                  <FieldError alert>{paymentError}</FieldError>
+                </div>
+              )}
+            </>
           )}
         </div>
       ) : (
@@ -518,8 +588,8 @@ export default function ApplicationForm() {
               );
               if (submitted) {
                 setSubmittedValues(values);
-                setPaymentNoticeState("idle");
-                setPaymentModalOpen(true);
+                setPaymentState("unpaid");
+                setPaymentError(null);
               }
             }}
             validationSchema={VALIDATION_SCHEMA}
@@ -615,8 +685,8 @@ export default function ApplicationForm() {
                     <p className="text-muted-foreground mt-1 text-sm">
                       The bootcamp lasts three months. There are no scholarships
                       for this cohort. You must pay the tuition before your
-                      registration is confirmed. Payment instructions will
-                      appear after you submit your application.
+                      registration is confirmed. You can pay securely online
+                      with Paystack right after you submit your application.
                     </p>
                   </div>
                   <CheckboxField
@@ -683,68 +753,6 @@ export default function ApplicationForm() {
           </Formik>
         </>
       )}
-      <Dialog open={paymentModalOpen} onOpenChange={setPaymentModalOpen}>
-        <DialogContent>
-          <DialogHeader>
-            <DialogTitle>Complete your bootcamp registration</DialogTitle>
-            <DialogDescription>
-              Pay the ₦70,000 tuition to the account below. Maka Tech will
-              review your application and confirm the transfer.
-            </DialogDescription>
-          </DialogHeader>
-          <div className="grid gap-4 px-6 py-5">
-            <div className="border-border bg-muted/40 grid gap-3 rounded-xl border p-4">
-              <div>
-                <p className="text-muted-foreground text-xs">Bank</p>
-                <p className="font-semibold">UBA</p>
-              </div>
-              <div>
-                <p className="text-muted-foreground text-xs">Account name</p>
-                <p className="font-semibold">
-                  Maka Integrated Technology Limited
-                </p>
-              </div>
-              <div>
-                <p className="text-muted-foreground text-xs">Account number</p>
-                <p className="text-xl font-bold tracking-wide">1031747948</p>
-              </div>
-              <div>
-                <p className="text-muted-foreground text-xs">Amount</p>
-                <p className="font-semibold">₦70,000</p>
-              </div>
-            </div>
-            <p className="text-muted-foreground text-sm leading-relaxed">
-              {paymentNoticeState === "sent"
-                ? "Your payment notice has been sent. An administrator will verify the transfer and contact you."
-                : "After transferring, select “I have paid” to notify our team. Your application details will be included so an administrator can verify your payment."}
-            </p>
-            {paymentNoticeState === "error" && (
-              <FieldError alert>
-                We could not send the payment notice. Please try again or email
-                info@makatechlimited.com.
-              </FieldError>
-            )}
-          </div>
-          <DialogFooter className="flex-col-reverse sm:flex-row">
-            <Button
-              className="rounded-full"
-              onClick={() => setPaymentModalOpen(false)}
-              variant="outline"
-            >
-              {paymentNoticeState === "sent" ? "Close" : "Cancel"}
-            </Button>
-            {paymentNoticeState !== "sent" && (
-              <Button
-                className="rounded-full"
-                isLoading={isSendingPaymentNotice}
-                onClick={handlePaymentConfirmation}
-              >
-                I have paid
-              </Button>
-            )}
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
     </div>
   );
 }
