@@ -1,0 +1,118 @@
+name: Deploy Apps Script
+
+# Publishes scripts/bootcamp-registration to the Google Apps Script project and
+# updates the existing web app deployment, so the /exec URL baked into the
+# website never changes. One-time setup is in
+# scripts/bootcamp-registration/README.md ("Automatic deployment").
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "scripts/bootcamp-registration/Code.gs"
+      - "scripts/bootcamp-registration/appsscript.json"
+      - "scripts/bootcamp-registration/.claspignore"
+      - ".github/workflows/deploy-apps-script.yml"
+  workflow_dispatch:
+
+# Never run two deployments at once, and never cancel one half-way.
+concurrency:
+  group: deploy-apps-script
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Test Apps Script
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+
+      # Pure Node: loads Code.gs against fake Google services. Fails on a
+      # syntax error or duplicate declaration, so a broken file never ships.
+      - name: Run Apps Script tests
+        run: node scripts/bootcamp-registration/Code.test.mjs
+
+  deploy:
+    name: Deploy to Apps Script
+    needs: test
+    # Manual runs from other branches must never deploy.
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # Holds the CLASPRC_JSON secret and the two IDs. Restrict this environment
+    # to the main branch in the repository settings.
+    environment: apps-script
+
+    env:
+      CLASPRC_JSON: ${{ secrets.CLASPRC_JSON }}
+      APPS_SCRIPT_ID: ${{ vars.APPS_SCRIPT_ID }}
+      APPS_SCRIPT_DEPLOYMENT_ID: ${{ vars.APPS_SCRIPT_DEPLOYMENT_ID }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+
+      - name: Check deployment settings
+        shell: bash
+        run: |
+          missing=0
+          for name in CLASPRC_JSON APPS_SCRIPT_ID APPS_SCRIPT_DEPLOYMENT_ID; do
+            if [ -z "${!name}" ]; then
+              echo "::error::$name is not set. See 'Automatic deployment' in scripts/bootcamp-registration/README.md."
+              missing=1
+            fi
+          done
+          [ "$missing" -eq 0 ] || exit 1
+          # The IDs go into a config file and a command line, so only accept
+          # the characters Google uses.
+          for name in APPS_SCRIPT_ID APPS_SCRIPT_DEPLOYMENT_ID; do
+            if ! printf '%s' "${!name}" | grep -Eq '^[A-Za-z0-9_-]{20,}$'; then
+              echo "::error::$name does not look like a Google script or deployment ID."
+              exit 1
+            fi
+          done
+
+      # Pinned to an exact version and installed without lifecycle scripts.
+      - name: Install clasp
+        run: npm install --global --ignore-scripts @google/clasp@3.4.1
+
+      - name: Write clasp credentials and config
+        shell: bash
+        run: |
+          umask 077
+          printf '%s' "$CLASPRC_JSON" > "$HOME/.clasprc.json"
+          printf '{"scriptId":"%s","rootDir":"scripts/bootcamp-registration"}\n' \
+            "$APPS_SCRIPT_ID" > .clasp.json
+
+      - name: Push code and manifest
+        run: clasp push --force
+
+      - name: Update the web app deployment
+        run: clasp update-deployment "$APPS_SCRIPT_DEPLOYMENT_ID" --description "GitHub ${GITHUB_SHA::7}"
+
+      - name: Show deployments
+        run: clasp list-deployments
+
+      - name: Remove credentials
+        if: always()
+        run: rm -f "$HOME/.clasprc.json" .clasp.json
